@@ -18,8 +18,10 @@
 退出码：0=已达标（无需动作）或已归档成功；1=dry-run 发现超限（需 --apply）；2=用法/文件错误。
 """
 import argparse
+import datetime
 import io
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -38,6 +40,7 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
 FLOW_HEAD = '## 流水区'
 LESSON_HEAD = '## 教训区'
+_ENTRY_MONTH_RE = re.compile(r'\b(20\d{2}-(?:0[1-9]|1[0-2]))(?:-(?:0[1-9]|[12]\d|3[01]))?\b')
 
 
 def load(path):
@@ -76,6 +79,33 @@ def lesson_lines(lines, heads):
     return j - i - 1
 
 
+def entry_month(entry_lines, fallback_month):
+    """从条目文本提取 YYYY-MM 月份；无日期时回退到 fallback_month。"""
+    for ln in entry_lines:
+        m = _ENTRY_MONTH_RE.search(ln)
+        if m:
+            return m.group(1)
+    return fallback_month
+
+
+def group_archive_targets(log_path, moved_blocks, archive_arg='', now=None):
+    """返回 [(archive_path, lines), ...]；未传 --archive 时按条目月份分组。"""
+    if archive_arg:
+        all_lines = [ln for blk in moved_blocks for ln in blk]
+        return [(archive_arg, all_lines)]
+    now_dt = now or datetime.datetime.now()
+    fallback_month = now_dt.strftime('%Y-%m')
+    log_dir = os.path.dirname(log_path)
+    grouped = {}
+    for blk in moved_blocks:
+        month = entry_month(blk, fallback_month)
+        grouped.setdefault(month, []).extend(blk)
+    return [
+        (os.path.join(log_dir, 'agent-log-archive-%s.md' % month), grp_lines)
+        for month, grp_lines in grouped.items()
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser(description='agent-log 机械归档（细则 #372）')
     ap.add_argument('--log', default=os.path.join('memory', 'agent-log.md'))
@@ -95,7 +125,6 @@ def main():
     if fs is None:
         print('E: %s 缺「%s」节' % (a.log, FLOW_HEAD))
         return 2
-    archive = a.archive or os.path.join(os.path.dirname(a.log), 'agent-log-archive-2026-09.md')
 
     lessons = lesson_lines(lines, heads)
     need = (fs['lines'] > a.flow_max) or (fs['bytes'] > a.flow_kb * 1024)
@@ -110,15 +139,17 @@ def main():
 
     # 计算需搬走的条目数：整行条目（以 '- ' 开头的行）从最旧开始
     entries = [i for i, ln in enumerate(fs['body']) if ln.startswith('- ')]
-    keep_lines, keep_bytes, moved = fs['lines'], fs['bytes'], []
+    keep_lines, keep_bytes, moved, moved_blocks = fs['lines'], fs['bytes'], [], []
     need_lines = keep_lines - a.flow_max
     target_bytes = keep_bytes - a.flow_kb * 1024
     idx = 0
     while idx < len(entries) and (keep_lines > a.flow_max or keep_bytes > a.flow_kb * 1024):
         s = entries[idx]
         e = entries[idx + 1] if idx + 1 < len(entries) else len(fs['body'])
-        moved.extend(fs['body'][s:e])
-        blk = len('\n'.join(fs['body'][s:e]).encode('utf-8'))
+        block = fs['body'][s:e]
+        moved_blocks.append(block)
+        moved.extend(block)
+        blk = len('\n'.join(block).encode('utf-8'))
         keep_lines -= (e - s)
         keep_bytes -= blk
         idx += 1
@@ -143,14 +174,18 @@ def main():
     _cp = _confine((a.log))
     Path(_cp).write_text('\n'.join(new_lines), encoding='utf-8', newline='\n')
 
-    arch_entry = ['', '## 轮转 %s（细则 #372 机械归档；移动非删除）' % __import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M'),
-                  ''] + moved
-    with open(archive, 'a', encoding='utf-8', newline='\n') as f:
-        f.write('\n'.join(arch_entry))
+    now_dt = datetime.datetime.now()
+    ts = now_dt.strftime('%Y-%m-%d %H:%M')
+    targets = group_archive_targets(a.log, moved_blocks, a.archive, now=now_dt)
+    for target_path, grp_lines in targets:
+        arch_entry = ['', '## 轮转 %s（细则 #372 机械归档；移动非删除）' % ts, ''] + grp_lines
+        with open(_confine(target_path), 'a', encoding='utf-8', newline='\n') as f:
+            f.write('\n'.join(arch_entry))
+        grp_count = sum(1 for ln in grp_lines if ln.strip())
+        print(' 已归档 %d 行 → %s' % (grp_count, target_path))
 
     lines2 = load(a.log)
     fs2 = flow_stats(lines2, split_sections(lines2))
-    print(' 已归档 %d 行 → %s' % (move_lines, archive))
     print(' 归档后流水区: %d 行 / %.1f KB' % (fs2['lines'], fs2['bytes'] / 1024.0))
     ok = (fs2['lines'] <= a.flow_max) and (fs2['bytes'] <= a.flow_kb * 1024)
     print('VERDICT: %s' % ('PASS（已回阈内）' if ok else 'PARTIAL（仍未达标，请复跑）'))
